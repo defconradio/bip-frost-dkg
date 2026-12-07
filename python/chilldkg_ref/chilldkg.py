@@ -23,7 +23,7 @@ from secp256k1lab.keys import pubkey_gen_plain
 from secp256k1lab.secp256k1 import GE, Scalar
 from secp256k1lab.util import bytes_from_int
 
-from . import encpedpop
+from . import encpedpop, simplpedpop
 from .util import (
     BIP_TAG,
     FaultyCoordinatorError,
@@ -135,7 +135,9 @@ class InvalidSignatureInCertificateError(ValueError):
 
 
 def recovery_ack_message(x: bytes, participant_id: int) -> bytes:
-    # Domain separation as described in BIP 340
+    # Domain separation as described in BIP 340. This ensures that an
+    # acknowledgment is not a valid CertEq signature (see certeq_message) and
+    # vice versa, even though both sign eq_input.
     prefix = (BIP_TAG + "recovery acknowledgment").encode()
     prefix = prefix + b"\x00" * (33 - len(prefix))
     assert len(prefix) == 33
@@ -583,7 +585,7 @@ class ParticipantState2(NamedTuple):
     params: SessionParams
     eq_input: bytes
     secshare: bytes
-    threshold_info: ThresholdInfo
+    sum_coms: VSSCommitment
 
 
 def participant_step1(
@@ -724,7 +726,7 @@ def participant_step2(
         raise FaultyCoordinatorError(*e.args) from e
     enc_cmsg, enc_secshares = cmsg1_parsed
 
-    secshare, enc_threshold_info, eq_input = encpedpop.participant_step2(
+    secshare, sum_coms, eq_input = encpedpop.participant_step2(
         state=enc_state,
         deckey=hostseckey,
         cmsg=enc_cmsg.to_bytes(),
@@ -734,9 +736,7 @@ def participant_step2(
     # Include the enc_shares in eq_input to ensure that participants agree on
     # all shares, which in turn ensures that they have the right recovery data.
     eq_input += b"".join([bytes_from_int(int(share)) for share in enc_secshares])
-    # Convert to chilldkg.ThresholdInfo type
-    threshold_info = ThresholdInfo._make(enc_threshold_info)
-    state2 = ParticipantState2(params, eq_input, secshare, threshold_info)
+    state2 = ParticipantState2(params, eq_input, secshare, sum_coms)
     sig = certeq_participant_step(hostseckey, participant_id, eq_input, aux_rand)
     pmsg2 = ParticipantMsg2(sig).to_bytes()
     return state2, pmsg2
@@ -804,7 +804,7 @@ def participant_finalize(
         LengthDoesNotMatchParamsError: If the length of `cmsg2` does not match
             the session parameters.
     """
-    params, eq_input, secshare, threshold_info = state2
+    params, eq_input, secshare, sum_coms = state2
     cmsg2_parsed = CoordinatorMsg2.from_bytes(cmsg2, n=len(params.hostpubkeys))
     try:
         certeq_verify(params.hostpubkeys, eq_input, cmsg2_parsed.cert)
@@ -812,6 +812,18 @@ def participant_finalize(
         raise FaultyCoordinatorError(
             "Coordinator has provided a certificate with an invalid signature"
         ) from e
+    try:
+        simpl_threshold_info, _ = simplpedpop.threshold_info_from_sum_coms(
+            sum_coms, len(params.hostpubkeys)
+        )
+    except simplpedpop.InfinitePubshareError as e:
+        # An honest coordinator would have rejected this certificate in
+        # coordinator_finalize.
+        raise FaultyCoordinatorError(
+            "Coordinator has provided a certificate with an infinite pubshare"
+        ) from e
+    # Convert to chilldkg.ThresholdInfo type
+    threshold_info = ThresholdInfo._make(simpl_threshold_info)
     return secshare, threshold_info, RecoveryData(eq_input + cmsg2_parsed.cert)
 
 
@@ -864,7 +876,7 @@ def participant_investigate(
 class CoordinatorState(NamedTuple):
     params: SessionParams
     eq_input: bytes
-    threshold_info: ThresholdInfo
+    sum_coms: VSSCommitment
 
 
 def coordinator_step1(
@@ -909,7 +921,7 @@ def coordinator_step1(
             raise FaultyParticipantError(participant_id, *e.args) from e
         pmsgs1_parsed.append(parsed)
 
-    enc_cmsg, enc_threshold_info, eq_input, enc_secshares = encpedpop.coordinator_step(
+    enc_cmsg, sum_coms, eq_input, enc_secshares = encpedpop.coordinator_step(
         pmsgs=[pmsg1.enc_pmsg.to_bytes() for pmsg1 in pmsgs1_parsed],
         t=t,
         enckeys=hostpubkeys,
@@ -918,9 +930,7 @@ def coordinator_step1(
         enc_cmsg, t=t, n=len(hostpubkeys)
     )
     eq_input += b"".join([bytes_from_int(int(share)) for share in enc_secshares])
-    # Convert to chilldkg.ThresholdInfo type
-    threshold_info = ThresholdInfo._make(enc_threshold_info)
-    state = CoordinatorState(params, eq_input, threshold_info)
+    state = CoordinatorState(params, eq_input, sum_coms)
     cmsg1 = CoordinatorMsg1(enc_cmsg_parsed, enc_secshares).to_bytes()
     return state, cmsg1
 
@@ -966,7 +976,7 @@ def coordinator_finalize(
         LengthDoesNotMatchParamsError: If the number of entries in `pmsgs2` does
             not match the session parameters.
     """
-    params, eq_input, threshold_info = state
+    params, eq_input, sum_coms = state
     if len(pmsgs2) != len(params.hostpubkeys):
         raise LengthDoesNotMatchParamsError
 
@@ -979,6 +989,30 @@ def coordinator_finalize(
             e.participant_id,
             "Participant has provided an invalid signature for the certificate",
         ) from e
+    if sum_coms.commitment_to_secret().infinity:
+        # An honest participant checks the pops before computing the sum of the
+        # commitments to the secrets. So, except with negligible probability,
+        # it never signs an eq_input in which this sum is infinity. Since the
+        # certificate is valid, every participant has signed, and thus every
+        # participant is faulty. We blame the first one.
+        raise FaultyParticipantError(
+            0,
+            "Participant has signed despite an infinite sum of commitments to secrets",
+        )
+    try:
+        simpl_threshold_info, _ = simplpedpop.threshold_info_from_sum_coms(
+            sum_coms, len(params.hostpubkeys)
+        )
+    except simplpedpop.InfinitePubshareError as e:
+        # An honest participant never signs an eq_input in which its own
+        # pubshare is infinity (see simplpedpop.participant_step2). Since the
+        # certificate is valid, this participant has signed and is thus faulty.
+        raise FaultyParticipantError(
+            e.participant_id,
+            "Participant has signed the certificate despite an infinite pubshare",
+        ) from e
+    # Convert to chilldkg.ThresholdInfo type
+    threshold_info = ThresholdInfo._make(simpl_threshold_info)
     cmsg2 = CoordinatorMsg2(cert).to_bytes()
     return cmsg2, threshold_info, RecoveryData(eq_input + cert)
 
@@ -1004,11 +1038,16 @@ def coordinator_investigate(pmsgs: list[bytes], params: SessionParams) -> list[b
             single participant (`65*n` bytes each).
 
     Raises:
+        InvalidHostPubkeyError: If `hostpubkeys` contains an invalid public key.
+        DuplicateHostPubkeyError: If `hostpubkeys` contains duplicates.
+        ThresholdOrCountError: If `1 <= t <= len(hostpubkeys) <= 128` does
+            not hold.
         FaultyParticipantError: If a participant is faulty. See the
             documentation of the exception for further details.
         LengthDoesNotMatchParamsError: If the number of entries in `pmsgs` or
             the length of an entry does not match the session parameters.
     """
+    params_validate(params)
     hostpubkeys, t = params
     n = len(hostpubkeys)
     if len(pmsgs) != n:
@@ -1055,16 +1094,23 @@ def recover_public(
     except InvalidSignatureInCertificateError as e:
         raise RecoveryDataError("Invalid certificate in recovery data") from e
 
-    # Compute threshold pubkey and individual pubshares
-    sum_coms, tweak, _ = sum_coms.invalid_taproot_commit()
-    thresh_pk = sum_coms.commitment_to_secret()
-    pubshares = [sum_coms.pubshare(i) for i in range(n)]
+    # A valid certificate doesn't rule out an infinite sum of the commitments to
+    # the secrets or an infinite pubshare, but it implies that some participant
+    # is faulty (see coordinator_finalize).
+    if sum_coms.commitment_to_secret().infinity:
+        raise RecoveryDataError(
+            "Infinite sum of commitments to secrets in recovery data"
+        )
 
-    threshold_info = ThresholdInfo(
-        t,
-        thresh_pk.to_bytes_compressed(),
-        [pubshare.to_bytes_compressed() for pubshare in pubshares],
-    )
+    # Compute threshold pubkey and individual pubshares
+    try:
+        simpl_threshold_info, tweak = simplpedpop.threshold_info_from_sum_coms(
+            sum_coms, n
+        )
+    except simplpedpop.InfinitePubshareError as e:
+        raise RecoveryDataError("Infinite pubshare in recovery data") from e
+    # Convert to chilldkg.ThresholdInfo type
+    threshold_info = ThresholdInfo._make(simpl_threshold_info)
     return threshold_info, params, (pubnonces, enc_secshares, tweak)
 
 
@@ -1180,6 +1226,20 @@ class RecoveryDataError(ValueError):
 ###
 
 
+def recovery_data_eq_input(recovery_data: RecoveryData, params: SessionParams) -> bytes:
+    # This deserializes the recovery data and verifies the certificate.
+    _, params_rec, _ = recover_public(recovery_data)
+    if params_rec != params:
+        raise RecoveryDataError(
+            "Recovery data does not match the provided session parameters"
+        )
+
+    # Acknowledgments sign only eq_input, not the certificate. The certificate
+    # is not unique: a participant can create another valid signature for its
+    # slot, so the same session can have several valid certificates.
+    return recovery_data[: -certeq_cert_len(len(params.hostpubkeys))]
+
+
 def participant_recovery_ack_sign(
     hostseckey: bytes,
     recovery_data: RecoveryData,
@@ -1192,6 +1252,13 @@ def participant_recovery_ack_sign(
     signature on the recovery data. This can be used for an optional
     acknowledgment round where participants acknowledge that they have
     successfully received the complete recovery data.
+
+    The acknowledgment signature covers the session transcript contained in
+    the recovery data but not the success certificate. A session can have
+    several valid certificates (e.g., if a participant signs the transcript
+    again), so the recovery data held by different participants may differ in
+    the certificate. Nevertheless, an acknowledgment verifies against any
+    valid recovery data of the same session.
 
     Arguments:
         hostseckey: Participant's long-term host secret key (32 bytes).
@@ -1211,13 +1278,13 @@ def participant_recovery_ack_sign(
         DuplicateHostPubkeyError: If `hostpubkeys` contains duplicates.
         ThresholdOrCountError: If `1 <= t <= len(hostpubkeys) <= 128` does
             not hold.
-        RecoveryDataError: If the recovery data is invalid or does not match
-            the provided parameters.
+        RecoveryDataError: If the recovery data is invalid (e.g., contains an
+            invalid certificate) or does not match the provided parameters.
     """
     hostpubkey = hostpubkey_gen(hostseckey)  # ValueError if len(hostseckey) != 32
 
     params_validate(params)
-    (hostpubkeys, t) = params
+    hostpubkeys = params.hostpubkeys
 
     try:
         participant_id = hostpubkeys.index(hostpubkey)
@@ -1228,17 +1295,9 @@ def participant_recovery_ack_sign(
     if len(aux_rand) != 32:
         raise ValueError
 
-    try:
-        (t_rec, _, hostpubkeys_rec, _, _, _) = deserialize_recovery_data(recovery_data)
-    except Exception as e:
-        raise RecoveryDataError("Failed to deserialize recovery data") from e
+    eq_input = recovery_data_eq_input(recovery_data, params)
 
-    if t_rec != t or hostpubkeys_rec != hostpubkeys:
-        raise RecoveryDataError(
-            "Recovery data does not match the provided session parameters"
-        )
-
-    sig = recovery_ack_sign(hostseckey, participant_id, recovery_data, aux_rand)
+    sig = recovery_ack_sign(hostseckey, participant_id, eq_input, aux_rand)
     rmsg = RecoveryAckMsg(sig).to_bytes()
     return rmsg
 
@@ -1263,8 +1322,8 @@ def participant_recovery_acks_verify(
         DuplicateHostPubkeyError: If `hostpubkeys` contains duplicates.
         ThresholdOrCountError: If `1 <= t <= len(hostpubkeys) <= 128` does
             not hold.
-        RecoveryDataError: If the recovery data is invalid or does not match
-            the provided parameters.
+        RecoveryDataError: If the recovery data is invalid (e.g., contains an
+            invalid certificate) or does not match the provided parameters.
         InvalidRecoveryAckError: If any recovery acknowledgment signature is
             invalid. Note that this does NOT mean the DKG failed
             (reaching this point implies the DKG itself was successful).
@@ -1274,24 +1333,16 @@ def participant_recovery_acks_verify(
             does not match the session parameters.
     """
     params_validate(params)
-    (hostpubkeys, t) = params
+    hostpubkeys = params.hostpubkeys
 
     if len(ack_sigs) != len(hostpubkeys):
         raise LengthDoesNotMatchParamsError
 
-    try:
-        (t_rec, _, hostpubkeys_rec, _, _, _) = deserialize_recovery_data(recovery_data)
-    except Exception as e:
-        raise RecoveryDataError("Failed to deserialize recovery data") from e
-
-    if t_rec != t or hostpubkeys_rec != hostpubkeys:
-        raise RecoveryDataError(
-            "Recovery data does not match the provided session parameters"
-        )
+    eq_input = recovery_data_eq_input(recovery_data, params)
 
     for i, sig in enumerate(ack_sigs):
         rmsg = RecoveryAckMsg.from_bytes(sig)
-        msg = recovery_ack_message(recovery_data, i)
+        msg = recovery_ack_message(eq_input, i)
         valid = schnorr_verify(
             msg,
             # Dropping the sign byte from hostpubkeys[i] is okay because msg
